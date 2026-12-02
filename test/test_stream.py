@@ -169,11 +169,15 @@ class TestStream(TestCase):
         m.current_stream().synchronize()
         final_state = case_fn(*init_state)
 
+        # Poll until the device finishes rather than sleeping for a fixed time.
+        # Device-side sleeps are calibrated in clock cycles, so if the GPU clock
+        # drops after calibration they can take several times longer than
+        # requested.
         done = m.current_stream().query()
-        # Sleeping for 200 ms on host should give the device plenty of time to
-        # finish.
-        time.sleep(0.2)
-        done = done or m.current_stream().query()
+        deadline = time.monotonic() + 30
+        while not done and time.monotonic() < deadline:
+            time.sleep(0.01)
+            done = m.current_stream().query()
         self.assertTrue(done)
         del final_state
 
