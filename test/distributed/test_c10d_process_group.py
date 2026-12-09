@@ -3,6 +3,8 @@
 import contextlib
 import math
 import sys
+import threading
+import time
 from datetime import timedelta
 
 import torch
@@ -133,20 +135,54 @@ class AbstractProcessGroupTest(C10dBackendTestContinuous):
         del work
         dist.barrier()
 
-    def test_work_wait_is_stream_ordered(self):
+    def _check_work_wait_is_stream_ordered(self, sync_from_thread=False):
         if self.device_type == "cpu":
             self.skipTest(f"{self.backend_name} does not use an accelerator")
+        tensor = torch.full((4,), float(self.rank + 1), device=self.device)
         dist.all_reduce(torch.ones(1, device=self.device))
         torch.accelerator.synchronize()
+        start = torch.Event(enable_timing=True)
+        end = torch.Event(enable_timing=True)
+        start.record()
         torch.get_device_module(self.device_type)._sleep(
             int(250 * get_cycles_per_ms(self.device_type))
         )
-        work = dist.all_reduce(torch.ones(4, device=self.device), async_op=True)
+        work = dist.all_reduce(tensor, async_op=True)
 
+        begin = time.perf_counter()
         work.wait()
+        wait_ms = (time.perf_counter() - begin) * 1000
+        if sync_from_thread and self.rank == 1:
+            # Like a backend or allocator thread syncing the device on one rank.
+            thread = threading.Thread(
+                target=torch.accelerator.synchronize, args=(self.device,)
+            )
+            thread.start()
+            thread.join()
+        result = tensor.clone()
+        end.record()
 
-        self.assertFalse(torch.accelerator.current_stream().query())
-        torch.accelerator.synchronize()
+        # Not current_stream().query(): on ROCm it stays False until the host has
+        # observed completion, so any incidental sync on one rank flips it.
+        end.synchronize()
+        gpu_ms = start.elapsed_time(end)
+        expected = torch.full_like(tensor, sum(range(1, self.world_size + 1)))
+        ok = torch.tensor(
+            [wait_ms < gpu_ms / 2, torch.equal(result, expected)],
+            dtype=torch.float,
+            device=self.device,
+        )
+        # A rank failing alone hangs teardown, so agree on the outcome first.
+        dist.all_reduce(ok, op=dist.ReduceOp.MIN)
+        self.assertEqual(
+            ok.tolist(), [1.0, 1.0], msg=f"wait {wait_ms:.3f} ms, GPU {gpu_ms:.1f} ms"
+        )
+
+    def test_work_wait_is_stream_ordered(self):
+        self._check_work_wait_is_stream_ordered()
+
+    def test_work_wait_is_stream_ordered_after_host_sync(self):
+        self._check_work_wait_is_stream_ordered(sync_from_thread=True)
 
     @contextlib.contextmanager
     def _hold_peers(self, key):
