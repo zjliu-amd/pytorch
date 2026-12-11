@@ -552,11 +552,14 @@ class ZeroRedundancyOptimizer(Optimizer, Joinable):
                 # Consolidate all local `state_dict`s on this rank, storing on
                 # CPU to save GPU memory
                 if rank == self.rank:
-                    # Directly append own optimizer state
+                    # Directly append own optimizer state. The copy must be
+                    # blocking: callers read these CPU tensors on the host
+                    # (e.g. pickling in `state_dict()` consumers), and a
+                    # non-blocking device-to-host copy may still be in flight.
                     self._all_state_dicts.append(
                         _recursive_copy_to_device(
                             self.optim.state_dict(),
-                            non_blocking=True,
+                            non_blocking=False,
                             device=torch.device("cpu"),
                         )
                     )
@@ -568,10 +571,11 @@ class ZeroRedundancyOptimizer(Optimizer, Joinable):
                         group=self.process_group,
                         device=self._default_device,
                     )
+                    # Blocking copy for the same reason as above
                     self._all_state_dicts.append(
                         _recursive_copy_to_device(
                             local_state_dict,
-                            non_blocking=True,
+                            non_blocking=False,
                             device=torch.device("cpu"),
                         )
                     )

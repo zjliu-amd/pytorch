@@ -10,6 +10,8 @@ import os
 import sys
 from contextlib import contextmanager, nullcontext
 from typing import Any, cast
+from unittest import skipUnless
+from unittest.mock import patch
 
 import numpy as np
 
@@ -45,6 +47,7 @@ from torch.testing._internal.common_utils import (
     instantiate_parametrized_tests,
     parametrize,
     run_tests,
+    TEST_CUDA,
 )
 
 
@@ -690,6 +693,73 @@ class TestZeroRedundancyOptimizerDistributed(TestZeroRedundancyOptimizerContinuo
             device=self.device,
         )
         optimizer.load_state_dict(optimizer_state_dict)
+
+    @skipUnless(TEST_CUDA, "requires torch.cuda._sleep")
+    @skip_if_no_gpu
+    def test_consolidate_state_dict_waits_for_copies(self):
+        """Check that the state consolidated to CPU is complete when
+        ``consolidate_state_dict()`` returns, even if the device stream lags
+        behind the host, so that it can be read (e.g. pickled) right away."""
+        REFERENCE_RANK = 0
+        # Long enough that the host reads the consolidated state before an
+        # unsynchronized device-to-host copy behind the delay could finish
+        SLEEP_CYCLES = 100_000_000
+        model = torch.nn.Sequential(
+            torch.nn.Linear(16, 32),
+            torch.nn.Linear(32, 8),
+        ).to(self.device)
+        optimizer = ZeroRedundancyOptimizer(
+            model.parameters(), optimizer_class=torch.optim.Adam, lr=1e-3
+        )
+        for _ in range(3):
+            optimizer.zero_grad()
+            model(torch.randn(4, 16, device=self.device)).sum().backward()
+            optimizer.step()
+
+        zro_module = sys.modules[ZeroRedundancyOptimizer.__module__]
+        orig_copy = zro_module._recursive_copy_to_device
+        in_copy = False
+
+        def delayed_copy(value, non_blocking, device):
+            # Delay the stream once per copy to CPU (i.e. once per shard), not
+            # on the recursive calls for the nested values
+            nonlocal in_copy
+            if in_copy or torch.device(device).type != "cpu":
+                return orig_copy(value, non_blocking=non_blocking, device=device)
+            in_copy = True
+            try:
+                torch.cuda._sleep(SLEEP_CYCLES)
+                return orig_copy(value, non_blocking=non_blocking, device=device)
+            finally:
+                in_copy = False
+
+        with patch.object(zro_module, "_recursive_copy_to_device", delayed_copy):
+            optimizer.consolidate_state_dict(to=REFERENCE_RANK)
+        # Serialize the consolidated state on the host without synchronizing
+        # with the device, as `broadcast_object_list()` does
+        object_list = [
+            optimizer.state_dict() if self.rank == REFERENCE_RANK else None
+        ]
+        dist.broadcast_object_list(object_list, src=REFERENCE_RANK)
+        consolidated_state = object_list[0]["state"]
+
+        # Each rank checks the consolidated state of the parameters in its own
+        # shard against its real local optimizer state
+        mismatches = []
+        for param, local_state in optimizer.optim.state.items():
+            global_index = optimizer._param_to_index[param]
+            for key, value in local_state.items():
+                consolidated = consolidated_state[global_index][key]
+                if not torch.equal(consolidated.cpu(), value.cpu()):
+                    mismatches.append(f"rank {self.rank} param {global_index} {key}")
+        # Gather the results so that all ranks fail together instead of hanging
+        gathered: list[Any] = [None] * self.world_size
+        dist.all_gather_object(gathered, mismatches)
+        all_mismatches = [m for rank_mismatches in gathered for m in rank_mismatches]
+        self.assertFalse(
+            all_mismatches,
+            "Consolidated state differs from the real state",
+        )
 
     def test_nondefault_process_group(self):
         """Check that ZeroRedundancyOptimizer works with a non-default process
