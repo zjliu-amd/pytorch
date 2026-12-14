@@ -469,6 +469,11 @@ class AbstractFlightRecorderHookTest:
         pg = self._init_pg()
         self._fr_hook(pg)
         sub = dist.new_group([last])
+        # Rank 0 is not in sub and returns at once. Finishing init on one side
+        # does not mean the peer has (Gloo's connecting side marks a pair
+        # connected without an ack), so without a sync rank 0 can destroy its
+        # PG and exit while the peer is still in connectFullMesh.
+        dist.barrier()
         if self.rank != last:
             return
         hook = self._fr_hook(sub)
