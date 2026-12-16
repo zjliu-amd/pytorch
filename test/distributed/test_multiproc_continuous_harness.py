@@ -4,12 +4,47 @@
 
 import multiprocessing
 import os
+import subprocess
+import sys
+import tempfile
+import textwrap
 import time
 import unittest
 from unittest.mock import patch
 
 import torch.testing._internal.common_distributed as cd
+from torch.testing._internal.common_distributed import requires_nccl, skip_if_lt_x_gpu
 from torch.testing._internal.common_utils import run_tests, TestCase
+
+
+# A class where one rank fails after a collective and the other passes; run in a
+# subprocess so its workers and teardown are real.
+_ONE_RANK_FAILS = textwrap.dedent(
+    """
+    import torch
+    import torch.distributed as dist
+    from torch.testing._internal.common_distributed import MultiProcContinuousTest
+    from torch.testing._internal.common_utils import run_tests
+
+    class OneRankFails(MultiProcContinuousTest):
+        world_size = 2
+
+        @classmethod
+        def backend_str(cls, device):
+            return "nccl"
+
+        def test_one_rank_fails(self):
+            torch.cuda.set_device(self.rank)
+            t = torch.ones(4, device="cuda")
+            dist.all_reduce(t)
+            torch.cuda.synchronize()
+            if self.rank == 1:
+                raise AssertionError("rank 1 failed on purpose")
+
+    if __name__ == "__main__":
+        run_tests()
+    """
+)
 
 
 # Built in a function so unittest doesn't collect and spawn them.
@@ -191,6 +226,53 @@ class TestMultiProcContinuousHarness(TestCase):
         self.assertLess(time.monotonic() - start, 5)
         for p in procs:
             self.assertFalse(p.is_alive())
+
+    def test_teardown_aborts_after_failure(self):
+        # After a failure the workers are told to abort their process groups,
+        # not to destroy them gracefully, which can wait on the failed rank.
+        class Q:
+            def __init__(self):
+                self.items = []
+
+            def put(self, x):
+                self.items.append(x)
+
+        for poison_pill, expected in ((False, None), (True, cd._ABORT_AND_EXIT)):
+            Sub = type("Sub", (self.Hung,), {})
+            Sub._processes_spawned = True
+            Sub.poison_pill = poison_pill
+            Sub.processes = []
+            Sub.task_queues = [Q(), Q()]
+            Sub.rdvz_file = "/nonexistent"
+            Sub.tearDownClass()
+            self.assertEqual([q.items for q in Sub.task_queues], [[expected]] * 2)
+
+    @requires_nccl()
+    @skip_if_lt_x_gpu(2)
+    def test_one_rank_failure_exits_quickly(self):
+        # A rank that fails must not leave the others hung in process group
+        # teardown until the class timeout, which hides the real failure.
+        timeout = 60
+        with tempfile.TemporaryDirectory() as d:
+            script = os.path.join(d, "one_rank_fails.py")
+            with open(script, "w") as f:
+                f.write(_ONE_RANK_FAILS)
+            env = dict(os.environ, DISTRIBUTED_TESTS_DEFAULT_TIMEOUT=str(timeout))
+            start = time.monotonic()
+            proc = subprocess.run(
+                [sys.executable, script],
+                cwd=d,
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=2 * timeout + 60,
+            )
+            elapsed = time.monotonic() - start
+        out = proc.stdout + proc.stderr
+        self.assertNotEqual(proc.returncode, 0, out)
+        self.assertIn("rank 1 failed on purpose", out)
+        self.assertNotIn("did not exit within", out)
+        self.assertLess(elapsed, timeout, out)
 
 
 if __name__ == "__main__":

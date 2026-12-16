@@ -1845,6 +1845,10 @@ class DynamoDistributedMultiProcTestCase(DistributedTestBase):
         self.run_test(test_name, parent_pipe)
 
 
+# Sent to MultiProcContinuousTest workers instead of None after a test failed
+_ABORT_AND_EXIT = "__abort_and_exit__"
+
+
 @preserves_unittest_skip_marks("_worker_run_main_wait")
 class MultiProcContinuousTest(TestCase):
     # Class variables:
@@ -1940,6 +1944,7 @@ class MultiProcContinuousTest(TestCase):
     @classmethod
     def _worker_loop(cls, rank, world_size, rdvz_file, task_queue, completion_queue):
         raised_exception = False
+        peer_failed = False
         # Sub tests are going to access these values, check first
         if not (0 <= rank < world_size):
             raise AssertionError(
@@ -1981,8 +1986,9 @@ class MultiProcContinuousTest(TestCase):
         while True:
             test_id = task_queue.get()
             logger.debug(f"Got test {test_id}")  # noqa: G004
-            # None means exit
-            if test_id is None:
+            # None means exit; _ABORT_AND_EXIT means exit after a peer failed
+            if test_id is None or test_id == _ABORT_AND_EXIT:
+                peer_failed = test_id is not None
                 break
 
             # If init failed with a skip, respond with SkipTest for all tests
@@ -2025,11 +2031,14 @@ class MultiProcContinuousTest(TestCase):
 
         # Termination
         logger.debug("Terminating ...")
-        # Calling destroy_process_group when workers have exceptions
-        # while others are doing collectives will cause a deadlock since
-        # it waits for enqueued collectives to finish.
-        # Only call this on a clean exit path
-        if not raised_exception:
+        # destroy_process_group waits for enqueued collectives and, on some
+        # backends (e.g. RCCL's comm destroy), for every peer to destroy too.
+        # After any rank failed, a peer may never get there, so abort instead,
+        # which only tears down this rank's communicators.
+        if raised_exception or peer_failed:
+            if c10d.is_initialized():
+                c10d.distributed_c10d._abort_process_group()
+        else:
             cls._cleanup_worker()
             c10d.destroy_process_group()
 
@@ -2157,9 +2166,11 @@ class MultiProcContinuousTest(TestCase):
             return
 
         logger.debug(f"Joining {cls.world_size} workers")  # noqa: G004
-        # Enqueue "None" to all workers to tell them to exit
+        # Tell all workers to exit; after a failure, to abort instead of a
+        # graceful destroy that can wait forever on the failed rank.
+        exit_msg = _ABORT_AND_EXIT if cls.__dict__.get("poison_pill", False) else None
         for task_queue in cls.task_queues:
-            task_queue.put(None)
+            task_queue.put(exit_msg)
 
         # Wait for all workers to exit; kill any that hang on shutdown so the
         # class reports an error instead of blocking the job.
