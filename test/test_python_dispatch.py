@@ -6,6 +6,7 @@ import gc
 import pickle
 import sys
 import tempfile
+import threading
 import unittest
 import weakref
 from copy import deepcopy
@@ -747,6 +748,104 @@ class TestPythonRegistration(TestCase):
         with torch.autocast(device_type="cpu", dtype=torch.bfloat16):
             # default behavior should have been restored
             self.assertEqual(torch.mm(a, b).dtype, torch.bfloat16)
+
+    def test_concurrent_first_dispatch_gets_canonical_op(self):
+        # Threads that access and dispatch custom ops for the first time at once
+        # (e.g. the ranks of a threaded process group under a dispatch mode)
+        # race on the lazy creation of torch.ops.<ns>, torch.ops.<ns>.<op> and
+        # torch.ops.<ns>.<op>.default. C++ caches a borrowed pointer to the
+        # OpOverload it passes as `func` to __torch_dispatch__, so every thread
+        # must get the single object that torch.ops keeps alive; a duplicate
+        # would be freed while C++ still points to it.
+        num_threads = 8
+        names = [f"op{i}" for i in range(50)]
+
+        # Use a tensor subclass rather than a TorchDispatchMode: entering modes
+        # from several threads at once is not thread-safe by itself (it updates
+        # process-global flags).
+        class RecordFuncs(torch.Tensor):
+            __torch_function__ = torch._C._disabled_torch_function_impl
+
+            @staticmethod
+            def __new__(cls, elem):
+                r = torch.Tensor._make_subclass(cls, elem)
+                # Holding the funcs keeps a duplicate alive, so a wrong object
+                # fails the identity checks below instead of crashing.
+                r.funcs = []
+                return r
+
+            @classmethod
+            def __torch_dispatch__(cls, func, types, args=(), kwargs=None):
+                args[0].funcs.append(func)
+                return args[0]
+
+        with _scoped_library(self.test_ns, "DEF") as lib:
+            for name in names:
+                lib.define(f"{name}(Tensor x) -> Tensor")
+            # Library.define created torch.ops.<test_ns>; drop it (and any
+            # stale _dir entries left by tearDown of earlier tests) so that the
+            # threads also race on creating the namespace.
+            vars(torch.ops).pop(self.test_ns, None)
+            torch.ops._dir[:] = [n for n in torch.ops._dir if n != self.test_ns]
+
+            barrier = threading.Barrier(num_threads)
+            results = [None] * num_threads
+            errors = []
+
+            def run(tid):
+                try:
+                    x = RecordFuncs(torch.ones(1))
+                    barrier.wait()
+                    ns = getattr(torch.ops, self.test_ns)
+                    for name in names:
+                        packet = getattr(ns, name)
+                        # Dispatch through both the packet and the overload.
+                        if tid % 2:
+                            packet.default(x)
+                        else:
+                            packet(x)
+                    results[tid] = (
+                        ns,
+                        [getattr(ns, name) for name in names],
+                        [getattr(ns, name).default for name in names],
+                        x.funcs,
+                    )
+                except Exception as e:
+                    errors.append(e)
+
+            switch_interval = sys.getswitchinterval()
+            # Switch threads as often as possible to interleave them inside the
+            # lazy creation code.
+            sys.setswitchinterval(1e-6)
+            try:
+                threads = [
+                    threading.Thread(target=run, args=(i,))
+                    for i in range(num_threads)
+                ]
+                for t in threads:
+                    t.start()
+                for t in threads:
+                    t.join()
+            finally:
+                sys.setswitchinterval(switch_interval)
+
+            self.assertEqual(errors, [])
+            ns = getattr(torch.ops, self.test_ns)
+            packets = [getattr(ns, name) for name in names]
+            overloads = [packet.default for packet in packets]
+            for tid, (t_ns, t_packets, t_overloads, t_funcs) in enumerate(results):
+                self.assertIs(t_ns, ns, msg=f"thread {tid}")
+                for name, a, b in zip(names, t_packets, packets, strict=True):
+                    self.assertIs(a, b, msg=f"thread {tid}: packet {name}")
+                for name, a, b in zip(names, t_overloads, overloads, strict=True):
+                    self.assertIs(a, b, msg=f"thread {tid}: overload {name}")
+                for name, a, b in zip(names, t_funcs, overloads, strict=True):
+                    self.assertIs(a, b, msg=f"thread {tid}: dispatched {name}")
+            # Each object is recorded once in dir() bookkeeping.
+            self.assertEqual(torch.ops._dir.count(self.test_ns), 1)
+            self.assertEqual(sorted(ns._dir), sorted(names))
+            for packet in packets:
+                self.assertEqual(packet._dir, ["default"])
 
 
 instantiate_parametrized_tests(TestPythonRegistration)

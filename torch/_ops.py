@@ -1461,10 +1461,15 @@ class OpOverloadPacket(Generic[_P, _T]):
                 if not _has_script_object_arg(schema)
                 else TorchBindOpOverload(self, op_, op_dk_, schema, tags)
             )
-            # cache the overload object
-            setattr(self, key, overload)
-            self._dir.append(key)
-            return overload
+            # cache the overload object. Several threads may race to create it
+            # (the GIL can switch inside this method), so publish it at most
+            # once and return the cached object to every caller: C++
+            # (getTorchApiFunction) caches a borrowed pointer to the returned
+            # object, which must be the one this packet keeps alive.
+            cached = self.__dict__.setdefault(key, overload)
+            if cached is overload:
+                self._dir.append(key)
+            return cached
         except RuntimeError:
             raise AttributeError(
                 f"The underlying op of '{str(self)}' has no overload name '{key}'"
@@ -1616,8 +1621,15 @@ class _OpNamespace(types.ModuleType):
         )
         opoverloadpacket.__module__ = self.__module__ + "." + namespace_name
         # cache the opoverloadpacket to ensure that each op corresponds to
-        # a unique OpOverloadPacket object
-        setattr(self, op_name, opoverloadpacket)
+        # a unique OpOverloadPacket object. Publish it at most once so that
+        # threads racing here all get the same packet (see
+        # OpOverloadPacket.__getattr__).
+        cached = self.__dict__.setdefault(op_name, opoverloadpacket)
+        if cached is not opoverloadpacket:
+            # Another thread won the race; drop the builtin registration that
+            # _get_packet made for our discarded op.
+            torch.jit._builtins._get_builtin_table().pop(id(op), None)
+            return cached
         self._dir.append(op_name)
         return opoverloadpacket
 
@@ -1672,11 +1684,13 @@ class _Ops(types.ModuleType):
         self._dir = []
 
     def __getattr__(self, name: str) -> _OpNamespace:
-        # Here we are creating `torch.ops.my_namespace`
+        # Here we are creating `torch.ops.my_namespace`. Publish it at most
+        # once so that threads racing here all get the same namespace.
         namespace = _OpNamespace(name)
-        setattr(self, name, namespace)
-        self._dir.append(name)
-        return namespace
+        cached = self.__dict__.setdefault(name, namespace)
+        if cached is namespace:
+            self._dir.append(name)
+        return cached
 
     def __iter__(self) -> Iterator[str]:
         return iter(self._dir)
