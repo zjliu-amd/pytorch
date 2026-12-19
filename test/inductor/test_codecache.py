@@ -4668,18 +4668,19 @@ class TestFxGraphCacheHashing(TestCase):
                     {"inductor_choices_class": OtherChoices, "triton.tlx_mode": None}
                 ):
                     self.assertIsInstance(V.choices, OtherChoices)
-            delattr(threadlocal, _choices._key)
-            # A handler created while TLX was off is left alone: the key must not
-            # install TLX, since the lowering keeps using that handler.
-            with config.patch(
-                {"inductor_choices_class": ModelChoices, "triton.tlx_mode": None}
-            ):
-                self.assertIsInstance(V.choices, ModelChoices)
-            with mock.patch.object(
-                tlx, "_install", side_effect=fake_install
-            ) as install:
-                self.assertEqual(key(ModelChoices, "allow"), no_install_key)
-                install.assert_not_called()
+                # Reading the config default does not set a handler on the
+                # thread either, so a later key still installs TLX, as the
+                # lowering's default would.
+                self.assertFalse(hasattr(threadlocal, _choices._key))
+                self.assertEqual(key(ModelChoices, "allow"), tlx_key)
+            # An explicitly set handler is left alone: the key must not install
+            # TLX, since the lowering keeps using that handler.
+            with V.set_choices_handler(ModelChoices()):
+                with mock.patch.object(
+                    tlx, "_install", side_effect=fake_install
+                ) as install:
+                    self.assertEqual(key(ModelChoices, "allow"), no_install_key)
+                    install.assert_not_called()
         finally:
             if hasattr(threadlocal, _choices._key):
                 delattr(threadlocal, _choices._key)

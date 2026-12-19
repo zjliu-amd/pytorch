@@ -8,12 +8,12 @@
 # and none of that belongs in a process that will never engage TLX.
 # virtualized._choices_default() calls maybe_install() on first use, and
 # FxGraphHashDetails calls it (via prepare_choices_class_for_cache_key) before
-# snapshotting the config when the thread has no handler yet, so with tlx_mode
-# set it can also run on a cache hit.
+# snapshotting the config when no handler is set explicitly on the thread, so
+# with tlx_mode set it can also run on a cache hit.
 # utils._tlx_registry() imports the same module, but in the parent process only
-# when tlx_mode is set, and only after the key is computed, so with no handler
-# on the thread the key's install already ran. A thread whose handler was
-# created with TLX off is not covered, as before.
+# when tlx_mode is set, and only after the key is computed, so with no explicit
+# handler on the thread the key's install already ran. A thread with an
+# explicitly set handler (V.set_choices_handler) is not covered, as before.
 
 import functools
 

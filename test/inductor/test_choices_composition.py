@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
+from functools import partial
 from types import SimpleNamespace
 from typing import Any
 from unittest.mock import patch
@@ -368,6 +369,70 @@ class ChoicesCompositionTest(TestCase):
             runtime_uuid,
             ("composed_inductor_choices", ("alpha:_alpha:7", "beta")),
         )
+
+    def test_reused_thread_follows_config_changes(self) -> None:
+        # A long-lived worker thread (like the autograd device thread that lowers
+        # a lazily compiled backward) must build V.choices from the config in
+        # effect at each read, not keep the first handler it built. Config
+        # overrides are thread-local, so the worker applies each one itself.
+        def get_runtime_and_cache_uuid(name: str) -> tuple[Any, Any]:
+            with config.patch(inductor_choices_class=partial(UUIDChoices, name)):
+                return (
+                    V.choices.uuid(),
+                    config.save_config_portable(ignore_private_configs=False)[
+                        "inductor_choices_class"
+                    ],
+                )
+
+        with ThreadPoolExecutor(max_workers=1) as executor:
+            for name in ("first", "second"):
+                runtime_uuid, cache_uuid = executor.submit(
+                    get_runtime_and_cache_uuid, name
+                ).result()
+                self.assertEqual(runtime_uuid, name)
+                self.assertEqual(cache_uuid, name)
+
+    def test_reused_thread_follows_registration_changes(self) -> None:
+        def get_uuid() -> Any:
+            return V.choices.uuid()
+
+        with ThreadPoolExecutor(max_workers=1) as executor:
+            register_inductor_choices("uuid", lambda: UUIDChoices("first"))
+            self.assertEqual(executor.submit(get_uuid).result(), "first")
+            register_inductor_choices("uuid", lambda: UUIDChoices("second"))
+            self.assertEqual(executor.submit(get_uuid).result(), "second")
+            unregister_inductor_choices("uuid")
+            self.assertIs(
+                type(executor.submit(lambda: V.choices).result()), InductorChoices
+            )
+
+    def test_default_follows_config_on_same_thread(self) -> None:
+        register_inductor_choices("registered", lambda: UUIDChoices("registered"))
+        self.assertEqual(V.choices.uuid(), "registered")
+        with config.patch(inductor_choices_class=partial(UUIDChoices, "patched")):
+            first = V.choices
+            self.assertEqual(
+                first.uuid(), ("composed_inductor_choices", ("patched", "registered"))
+            )
+            # Unchanged config reuses the same handler object.
+            self.assertIs(V.choices, first)
+        self.assertEqual(V.choices.uuid(), "registered")
+
+    def test_explicit_handler_wins_and_does_not_pin_default(self) -> None:
+        direct = UUIDChoices("direct")
+        with V.set_choices_handler(direct):
+            with config.patch(inductor_choices_class=partial(UUIDChoices, "cfg")):
+                self.assertIs(V.choices, direct)
+            register_inductor_choices("uuid", lambda: UUIDChoices("registered"))
+            self.assertIs(V.choices, direct)
+        # Leaving the context restores "unset", not a default built on entry.
+        self.assertFalse(hasattr(threadlocal, _choices._key))
+        self.assertEqual(V.choices.uuid(), "registered")
+        with config.patch(inductor_choices_class=partial(UUIDChoices, "after")):
+            self.assertEqual(
+                V.choices.uuid(),
+                ("composed_inductor_choices", ("after", "registered")),
+            )
 
     def test_inherited_default_is_used_when_nobody_overrides(self) -> None:
         register_inductor_choices("beta", BetaChoices)

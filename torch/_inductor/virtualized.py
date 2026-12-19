@@ -138,6 +138,9 @@ class NullHandler:
 # from the parent.
 _PoisonedVirtual = object()
 
+# Marks a virtualized value that has not been set on this thread.
+_UNSET = object()
+
 
 class Virtualized(Generic[T]):
     """
@@ -158,7 +161,10 @@ class Virtualized(Generic[T]):
         self._default = default
 
     def _set_handler(self, value: T) -> AbstractContextManager[None]:
-        prior = self._get_handler(False)
+        # Read the raw slot rather than _get_handler(): calling the default
+        # here and restoring its result on exit would pin a lazily built
+        # default (e.g. V.choices) on the thread.
+        prior = getattr(threadlocal, self._key, _UNSET)
         setattr(threadlocal, self._key, value)
 
         @contextmanager
@@ -166,7 +172,10 @@ class Virtualized(Generic[T]):
             try:
                 yield
             finally:
-                self._set_handler(prior)
+                if prior is _UNSET:
+                    vars(threadlocal).pop(self._key, None)
+                else:
+                    setattr(threadlocal, self._key, prior)
 
         return ctx()
 
@@ -250,21 +259,40 @@ _active_user_lowering_ops: Virtualized[OrderedSet[Any]] = Virtualized(
 )
 
 
+# Thread-local slot for the config-derived default choices handler, kept apart
+# from the V.choices slot (which holds only an explicitly set handler).
+_CHOICES_DEFAULT_KEY = "__torchinductor_choices_default"
+
+
 def _choices_default():
     """
-    Lazy init the global choices handler
+    Build or reuse the choices handler derived from config, used when no handler
+    was set on this thread with V.set_choices_handler.
 
     We virtualize InductorChoices to allow changing inductor heuristics from out of tree.
+
+    The handler is cached per thread, keyed on config.inductor_choices_class and
+    the registered choices, and rebuilt when either changes. It is not stored in
+    the V.choices slot: a long-lived thread (e.g. the autograd device thread that
+    lowers a lazily compiled backward) would otherwise keep the first handler it
+    built and ignore later config changes.
     """
     from torch._inductor import config
-    from torch._inductor.choices import create_inductor_choices
+    from torch._inductor.choices import (
+        create_inductor_choices,
+        registered_inductor_choices,
+    )
 
     # Has to precede the inductor_choices_class read: installing the torchTLX
     # integration is what sets it.
     _install_choices_integrations()
 
-    rv = create_inductor_choices(config.inductor_choices_class)
-    setattr(threadlocal, _choices._key, rv)
+    key = (config.inductor_choices_class, registered_inductor_choices())
+    cached = getattr(threadlocal, _CHOICES_DEFAULT_KEY, None)
+    if cached is not None and cached[0] == key:
+        return cached[1]
+    rv = create_inductor_choices(key[0])
+    setattr(threadlocal, _CHOICES_DEFAULT_KEY, (key, rv))
     return rv
 
 
@@ -276,12 +304,13 @@ def _install_choices_integrations() -> None:
 
 def prepare_choices_class_for_cache_key() -> None:
     """
-    Called by FxGraphHashDetails before it snapshots the config. If this thread
-    has no choices handler yet, run the installs that creating one runs first
-    (see _choices_default), so config.inductor_choices_class names the class the
-    first lowering will use. Don't create the handler: it would stay on the thread
-    and ignore a later compile's inductor_choices_class. An existing handler is
-    left alone, as before.
+    Called by FxGraphHashDetails before it snapshots the config. If no choices
+    handler was set explicitly on this thread, the lowering uses the config
+    default, and resolving it runs these installs first (see _choices_default);
+    run them now so config.inductor_choices_class names the class the lowering
+    will use. Don't build the handler: hashing needs only the config. An
+    explicitly set handler (V.set_choices_handler) is left alone, since the
+    lowering keeps using it whatever the config says.
     """
     if not hasattr(threadlocal, _choices._key):
         _install_choices_integrations()
