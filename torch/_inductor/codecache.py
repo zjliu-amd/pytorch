@@ -5438,13 +5438,22 @@ def cutlass_key() -> bytes:
 
 
 class DLLWrapper:
-    """A wrapper for a dynamic library."""
+    """A wrapper for a dynamic library.
+
+    ``unload_on_close=False`` makes ``close()`` only mark the wrapper closed and
+    leave the library mapped for the rest of the process. ``ROCmCodeCache`` uses
+    it to avoid a rocprofiler-sdk use-after-free, see
+    ``_rocm_unloading_hip_libraries_is_unsafe``.
+    """
 
     def __init__(
         self,
         lib_path: str,
+        *,
+        unload_on_close: bool = True,
     ) -> None:
         self.lib_path = lib_path
+        self.unload_on_close = unload_on_close
         self.is_open = False
         self.open()
 
@@ -5455,7 +5464,8 @@ class DLLWrapper:
 
     def close(self) -> None:
         if self.is_open:
-            self._dlclose()
+            if self.unload_on_close:
+                self._dlclose()
             self.is_open = False
 
     def _dlclose(self) -> None:
@@ -5907,6 +5917,34 @@ class XPUCodeCache(CUTLASSCodeCache):
         return (cls.dll_cache[dst_file_path], hash_key, source_code_path)
 
 
+@functools.cache
+def _rocm_unloading_hip_libraries_is_unsafe() -> bool:
+    """Whether dlclose-ing an Inductor-built HIP .so can crash this process.
+
+    This is a PyTorch-side mitigation, not the root fix. rocprofiler-sdk before
+    ROCm 10.3 keeps a raw pointer to the most recently registered HIP fat binary
+    and does not hook ``__hipUnregisterFatBinary``. If that .so is unloaded
+    before any of its kernels ran in this process, the next first-time code
+    object load (any kernel, e.g. ``torch.linspace``) reads 4096 bytes from the
+    unmapped range and segfaults. rocprofiler-sdk is active in every torch
+    process because libtorch exports ``rocprofiler_configure`` (Kineto), so no
+    profiler needs to be enabled. Inductor's ROCm autotuning hits this: the
+    main process loads a CK .so only to query its workspace size and then
+    closes it. The root fix is ROCm/rocm-systems PR #13668 (f756116, "forget
+    HIP fat binaries when HIP unregisters them") in rocprofiler-sdk, shipped in
+    ROCm 10.3. Remove this gate once PyTorch requires ROCm >= 10.3.
+
+    The gate compares the ROCm SDK release, ``torch.version.rocm`` (e.g.
+    "10.2.0"), not the HIP runtime version ``torch.version.hip`` (e.g. 7.17
+    on ROCm 10.2). ``_rocm_version_at_least`` uses ``torch.version.hip`` only
+    when ``rocm`` is missing. That version is never higher than the release,
+    so the fallback keeps libraries loaded rather than unloading them.
+    """
+    from torch._inductor.utils import _rocm_version_at_least
+
+    return bool(torch.version.hip) and not _rocm_version_at_least(10, 3)
+
+
 @clear_on_fresh_cache
 class ROCmCodeCache:
     """
@@ -6010,7 +6048,17 @@ class ROCmCodeCache:
         dst_file_path, hash_key, source_code_path = cls.compile(
             source_code, dst_file_ext
         )
-        return (DLLWrapper(dst_file_path), hash_key, source_code_path)
+        # On ROCm < 10.3 every HIP .so loaded here stays mapped until exit (and
+        # its code objects stay on the GPU if its kernels ran), see
+        # _rocm_unloading_hip_libraries_is_unsafe.
+        return (
+            DLLWrapper(
+                dst_file_path,
+                unload_on_close=not _rocm_unloading_hip_libraries_is_unsafe(),
+            ),
+            hash_key,
+            source_code_path,
+        )
 
 
 class CodeCacheFuture:

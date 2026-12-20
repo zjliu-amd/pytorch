@@ -1,7 +1,11 @@
 # Owner(s): ["module: inductor"]
 
 import ctypes
+import os
 import shutil
+import subprocess
+import sys
+import tempfile
 import unittest
 from unittest import mock
 
@@ -18,6 +22,7 @@ from torch._inductor.utils import fresh_cache
 from torch.testing._internal.common_device_type import instantiate_device_type_tests
 from torch.testing._internal.common_utils import (
     HardwareClassification,
+    IS_LINUX,
     skipIfRocmWindows,
     TEST_WITH_ROCM,
 )
@@ -206,6 +211,73 @@ class TestCUDACodeCache(GPUCodeCache):
     @skipIfRocmWindows(msg=_ROCM_CODECACHE_LINUX_ONLY)
     def test_async_compile(self, device):
         self.gpu_async_compile(device)
+
+
+# Loads a HIP .so through ROCmBenchmarkRequest without launching its kernel (as
+# the main process does when CK autotuning benchmarks in a subprocess), closes
+# it, then launches a kernel whose code object is not loaded yet. If the close
+# unmapped the .so, a PROT_NONE guard keeps the range from being reused, so a
+# stale read of it faults every time instead of only sometimes.
+_ROCM_UNLOAD_THEN_LAUNCH_SCRIPT = r'''
+import ctypes, mmap, os, torch
+from torch._inductor.autotune_process import TensorMeta
+from torch._inductor.codegen.rocm.rocm_benchmark_request import ROCmBenchmarkRequest
+
+source_code = """
+#include <hip/hip_runtime.h>
+__global__ void add_one(float* x) { x[threadIdx.x] += 1.0f; }
+extern "C" __attribute__((__visibility__("default"))) int noop() { return 0; }
+"""
+
+def mapped_range(path):
+    lines = [l.split()[0] for l in open("/proc/self/maps") if l.rstrip().endswith(path)]
+    if not lines:
+        return None
+    return int(lines[0].split("-")[0], 16), int(lines[-1].split("-")[1], 16)
+
+torch.empty(1, device="cuda")
+meta = TensorMeta(device=torch.device("cuda"), dtype=torch.float32, sizes=(1,), strides=(1,), offset=0)
+bmreq = ROCmBenchmarkRequest("noop", [], meta, [], source_code)
+bmreq.ensure_dll_loaded()
+lib_path = os.path.realpath(bmreq.DLL.lib_path)
+bmreq.DLL.noop()
+lo, hi = mapped_range(lib_path)
+bmreq.cleanup_run_fn()
+if mapped_range(lib_path) is None:
+    libc = ctypes.CDLL(None)
+    libc.mmap.restype = ctypes.c_void_p
+    libc.mmap.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_long]
+    MAP_FIXED_NOREPLACE = 0x100000
+    libc.mmap(lo, hi - lo, 0, mmap.MAP_PRIVATE | mmap.MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0)
+y = torch.linspace(0.5, 2.0, 4096, device="cuda")
+torch.cuda.synchronize()
+print("last", y[-1].item())
+'''  # noqa: B950
+
+
+@unittest.skipIf(not (TEST_WITH_ROCM and IS_LINUX), "ROCm on Linux only")
+@unittest.skipIf(not torch.cuda.is_available(), "requires a GPU")
+class TestROCmCodeCacheUnload(InductorTestCase):
+    hw_classification = HardwareClassification.CUDA
+
+    def test_close_unlaunched_dll_then_launch_new_kernel(self):
+        # rocprofiler-sdk before ROCm 10.3 keeps a pointer to the last registered
+        # HIP fat binary after its .so is unloaded and segfaults on the next
+        # code object load (fixed by ROCm/rocm-systems PR #13668). Runs in a
+        # subprocess because the failure is a segfault and needs a fresh process
+        # in which linspace's code object has not been loaded yet.
+        if not _has_rocm_compiler():
+            raise unittest.SkipTest("requires the ROCm compiler")
+        with tempfile.TemporaryDirectory() as cache_dir:
+            proc = subprocess.run(
+                [sys.executable, "-c", _ROCM_UNLOAD_THEN_LAUNCH_SCRIPT],
+                env={**os.environ, "TORCHINDUCTOR_CACHE_DIR": cache_dir},
+                capture_output=True,
+                text=True,
+                timeout=600,
+            )
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertIn("last 2.0", proc.stdout)
 
 
 @requires_triton()
