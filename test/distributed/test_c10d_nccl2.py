@@ -1947,31 +1947,38 @@ class ProcessGroupNCCL2TimingTest(_ProcessGroupNCCL2OptionsTest):
         os.environ["TORCH_NCCL_ENABLE_TIMING"] = "1"
         super()._init_pg(rank, world_size, rdvz_file)
 
-    @requires_nccl()
-    @skip_if_lt_x_gpu(2)
-    def test_coalescing_window_keeps_op_duration(self) -> None:
+    def _check_coalescing_window(self, calibration_scale: float = 1.0) -> None:
         # The sleep and its events run on the current device.
         torch.cuda.set_device(self.device)
         pg = dist.distributed_c10d._get_default_group()
         first = torch.ones(4, device=self.device)
         last = torch.ones(4, device=self.device)
-        sleep_cycles = int(100 * get_cycles_per_ms())
-        sleep_start = torch.cuda.Event(enable_timing=True)
-        sleep_end = torch.cuda.Event(enable_timing=True)
+        sleep_cycles = int(100 * get_cycles_per_ms() * calibration_scale)
         self._check_all_reduce()
-        pg._start_coalescing(self.device)
-        dist.all_reduce(first, async_op=True)
-        # Delay the last op so the window starts well before it does.
-        sleep_start.record()
-        torch.cuda._sleep(sleep_cycles)
-        sleep_end.record()
-        last_work = dist.all_reduce(last, async_op=True)
-        window = pg._end_coalescing(self.device)
-        window.wait()
-        torch.cuda.synchronize(self.device)
-        # _sleep counts shader clock cycles, which can tick faster than during
-        # the calibration, so compare against the measured sleep.
-        sleep_ms = sleep_start.elapsed_time(sleep_end)
+        # get_cycles_per_ms() is calibrated once per process, and a stall during
+        # the calibration makes this sleep far shorter than 100 ms. Rescale it
+        # from the measured sleep and retry; all ranks retry together.
+        for _ in range(3):
+            sleep_start = torch.cuda.Event(enable_timing=True)
+            sleep_end = torch.cuda.Event(enable_timing=True)
+            pg._start_coalescing(self.device)
+            dist.all_reduce(first, async_op=True)
+            # Delay the last op so the window starts well before it does.
+            sleep_start.record()
+            torch.cuda._sleep(sleep_cycles)
+            sleep_end.record()
+            last_work = dist.all_reduce(last, async_op=True)
+            window = pg._end_coalescing(self.device)
+            window.wait()
+            torch.cuda.synchronize(self.device)
+            # _sleep counts shader clock cycles, which can tick faster than
+            # during the calibration, so compare against the measured sleep.
+            sleep_ms = sleep_start.elapsed_time(sleep_end)
+            shortest = torch.tensor([sleep_ms], device=self.device)
+            dist.all_reduce(shortest, op=dist.ReduceOp.MIN)
+            if shortest.item() > 10:
+                break
+            sleep_cycles = int(sleep_cycles * max(2, 100 / max(sleep_ms, 1)))
         # A much shorter sleep would put the gap check within launch noise.
         self.assertGreater(sleep_ms, 10)
         # Compare against the last op rather than a fixed bound: rank skew
@@ -1979,6 +1986,17 @@ class ProcessGroupNCCL2TimingTest(_ProcessGroupNCCL2OptionsTest):
         self.assertGreater(
             window._get_duration() - last_work._get_duration(), sleep_ms / 2
         )
+
+    @requires_nccl()
+    @skip_if_lt_x_gpu(2)
+    def test_coalescing_window_keeps_op_duration(self) -> None:
+        self._check_coalescing_window()
+
+    @requires_nccl()
+    @skip_if_lt_x_gpu(2)
+    def test_coalescing_window_short_calibration(self) -> None:
+        # As if a stall during the calibration made it read 20x too long.
+        self._check_coalescing_window(calibration_scale=1 / 20)
 
     @requires_nccl()
     @skip_if_lt_x_gpu(2)
